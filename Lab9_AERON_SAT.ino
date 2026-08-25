@@ -66,7 +66,7 @@ PMS pms(Serial2);  // Uses hardware UART1 via Serial2
 PMS::DATA pmsData;
 
 // ===== Air Quality Sensor =====
-AirQualityMp503 air_quality;  // Uses HEPTA-SAT ADC
+AirQualityMp503 air_quality;         // Uses HEPTA-SAT ADC
 constexpr uint8_t kUserChannel = 1;  // set to 1, 2, or 3
 constexpr uint8_t kMcp3208CsPin = 17;
 constexpr uint8_t kWarmupSeconds = 0;  // 20; // Not used for now...
@@ -130,6 +130,44 @@ struct HkData {
 };
 HkData hkData;
 
+// ==== GPS datetime formatting ====
+// Two ASCII digits -> integer, e.g. "25" -> 25. Used by format_gps_datetime()
+// below to decode GpsFix::date ("ddmmyy") without pulling in atoi()/<stdlib.h>
+// for two-character fields.
+int two_digit_to_int(const char *s) {
+  return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+// Formats fix.utc_time ("hhmmss.sss") + fix.date ("ddmmyy") -- both parsed
+// from the GPRMC sentence, see gps_fix.h -- into an ISO-8601 UTC datetime
+// string, e.g. "2026-08-25T12:34:56.789Z". NMEA's 2-digit year has no
+// century; this assumes 20xx, same as every other GPS receiver still in
+// service. gps_async.cpp's handle_gprmc() only updates these fields on a
+// valid fix (status 'A'), exactly like lat/lon, so once set they read as
+// "last known" (not re-zeroed) if lock is briefly lost -- same staleness
+// behavior as position. Writes an empty string if no GPRMC has ever
+// validated yet (fix.date[0] == '\0') rather than guessing a bogus
+// 1970-01-01-ish date from all-zero fields.
+void format_gps_datetime(const GpsFix &fix, char *buf, size_t buf_size) {
+  if (fix.date[0] == '\0') {
+    buf[0] = '\0';
+    return;
+  }
+
+  int day   = two_digit_to_int(fix.date);
+  int month = two_digit_to_int(fix.date + 2);
+  int year  = 2000 + two_digit_to_int(fix.date + 4);
+
+  int whole_time  = (int)fix.utc_time;
+  int hour        = whole_time / 10000;
+  int minute      = (whole_time / 100) % 100;
+  int second      = whole_time % 100;
+  int millisecond = (int)((fix.utc_time - (float)whole_time) * 1000.0f + 0.5f);
+
+  snprintf(buf, buf_size, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+           year, month, day, hour, minute, second, millisecond);
+}
+
 // ============================================================
 // Core 1 -- async, non-blocking work happens here (see setup1()/loop1()
 // below). GPS lives in gps_async.{h,cpp}; add more subsystems the same way
@@ -165,7 +203,7 @@ constexpr const char *kCsvHeader =
   "pm1_0_ugm3,pm2_5_ugm3,pm10_0_ugm3,"
   "aq_raw,aq_level,"
   "bme_temp_c,bme_hum_pct,bme_press_hpa,"
-  "gps_has_fix,gps_sats_used,gps_sats_view,gps_hdop,"
+  "gps_datetime_utc,gps_has_fix,gps_sats_used,gps_sats_view,gps_hdop,"
   "gps_lat,gps_lon,gps_alt_m,gps_vel_ms,gps_hdg_deg\r\n";
 
 // Rows are buffered in RAM and only actually written to the SD card every
@@ -173,7 +211,7 @@ constexpr const char *kCsvHeader =
 // cycle, trading up to (kCsvBufferRows - 1) rows of data-loss risk on a
 // sudden power loss for far less SD wear/latency during normal operation.
 constexpr uint8_t kCsvBufferRows = 5;
-constexpr uint16_t kCsvRowMaxLen = 160;  // generous upper bound for one formatted row
+constexpr uint16_t kCsvRowMaxLen = 200;  // generous upper bound for one formatted row (incl. the ISO-8601 gps_datetime_utc field)
 constexpr uint16_t kCsvBufLen = kCsvBufferRows * kCsvRowMaxLen;
 
 char csv_buf[kCsvBufLen];
@@ -240,19 +278,22 @@ void csv_clear() {
 // a new parameter through here.
 void log_csv_row(const HkData &hk, const AqData &aq, const PMS::DATA &pm,
                  const BmeReading &bme, const GpsFix &fix, bool has_fix) {
+  char datetime[32];
+  format_gps_datetime(fix, datetime, sizeof(datetime));
+
   char line[kCsvRowMaxLen];
   int n = snprintf(line, sizeof(line),
                    "%lu,%.2f,%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,"
                    "%u,%u,%u,"
                    "%u,%s,"
                    "%.2f,%.2f,%.2f,"
-                   "%u,%u,%u,%.2f,"
+                   "%s,%u,%u,%u,%.2f,"
                    "%.6f,%.6f,%.1f,%.2f,%.1f\r\n",
                    (unsigned long)millis(), hk.temp, hk.bus_v, hk.v5, hk.v3v3, hk.sap, hk.isol, hk.ichg,
                    pm.PM_AE_UG_1_0, pm.PM_AE_UG_2_5, pm.PM_AE_UG_10_0,
                    aq.raw, air_quality_to_string(aq.level),
                    bme.temp_c, bme.hum_pct, bme.press_hpa,
-                   has_fix ? 1 : 0, fix.sat_num, fix.sats_in_view, fix.hdop,
+                   datetime, has_fix ? 1 : 0, fix.sat_num, fix.sats_in_view, fix.hdop,
                    fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
 
   if (n <= 0)
@@ -305,8 +346,11 @@ void report_bme_com() {
 }
 
 void report_gps_com(const GpsFix &fix, bool has_fix) {
-  com.printf("GPS:FIX=%u,QUAL=%u,SATS_USED=%u,SATS_VIEW=%u,HDOP=%.2f,LAT=%.6f,LON=%.6f,ALT=%.1f,VEL=%.2f,HDG=%.1f\r\n",
-             has_fix ? 1 : 0, fix.fix_quality, fix.sat_num, fix.sats_in_view, fix.hdop,
+  char datetime[32];
+  format_gps_datetime(fix, datetime, sizeof(datetime));
+
+  com.printf("GPS:FIX=%u,DATETIME=%s,QUAL=%u,SATS_USED=%u,SATS_VIEW=%u,HDOP=%.2f,LAT=%.6f,LON=%.6f,ALT=%.1f,VEL=%.2f,HDG=%.1f\r\n",
+             has_fix ? 1 : 0, datetime, fix.fix_quality, fix.sat_num, fix.sats_in_view, fix.hdop,
              fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
 }
 
@@ -324,6 +368,14 @@ void report_all_com(const HkData &hk, const AqData &aq, const GpsFix &fix, bool 
 // tick, instead of only on the on-demand 'S' request. Off by default so the
 // downlink stays quiet until asked; flip on for a continuous telemetry feed.
 bool auto_report_all_com = false;
+
+// 'h' -- same idea as 's' above, but HK-only (report_hk_com()). Defaults to
+// ON (unlike 's') so HK telemetry -- the housekeeping data most relevant to
+// "is the satellite still healthy" -- flows automatically from boot without
+// needing a command first. Actually sending it is gated on !auto_report_all_com
+// at the call site below: once 's' is on, report_all_com() already includes
+// an HK line every tick, so also sending this one would just duplicate it.
+bool auto_report_hk_com = true;
 
 // 'R' -- reports how many data rows are currently in /telemetry.csv
 // (excluding the header), so the ground can decide whether it's worth
@@ -477,10 +529,13 @@ void loop() {
   // debugging why one hasn't landed yet (0 sats in view -> antenna/wiring;
   // many sats but low SNR -> weak signal / indoors).
   if (GPS_ENABLED) {
+    char datetime[32];
+    format_gps_datetime(fix, datetime, sizeof(datetime));
+
     cdh.printf(
-      "GPS: %s (fix %lus old, gsv %lus old): fix_quality=%u sats_used=%u sats_view=%u hdop=%.2f "
+      "GPS: %s @ %s (fix %lus old, gsv %lus old): fix_quality=%u sats_used=%u sats_view=%u hdop=%.2f "
       "lat=%.6f lon=%.6f alt=%.1fm vel=%.2fm/s hdg=%.1f\r\n",
-      has_fix ? "FIX" : "no fix",
+      has_fix ? "FIX" : "no fix", datetime,
       (unsigned long)((millis() - fix.fix_millis) / 1000),
       (unsigned long)((millis() - fix.gsv_millis) / 1000),
       fix.fix_quality, fix.sat_num, fix.sats_in_view, fix.hdop,
@@ -546,6 +601,12 @@ void loop() {
           auto_report_all_com = !auto_report_all_com;
           com.printf("Auto-send all sensor data: %s\r\n", auto_report_all_com ? "ON" : "OFF");
           break;
+        // h = toggle auto-send of HK only every tick (like 's', but HK-only;
+        // defaults to ON -- see auto_report_hk_com's comment above)
+        case 'h':
+          auto_report_hk_com = !auto_report_hk_com;
+          com.printf("Auto-send HK data: %s\r\n", auto_report_hk_com ? "ON" : "OFF");
+          break;
         // p = Ping
         case 'p':
           com.printf("Pong\r\n");
@@ -556,7 +617,7 @@ void loop() {
           break;
         // ? = list available commands
         case '?':
-          com.println("Commands: G=GPS H=HK S=All C=CSV R=CSVRows X=CSVClear A=AQ P=PM B=BME s=AutoAll p=Ping r=Reset ?=Help");
+          com.println("Commands: G=GPS H=HK S=All C=CSV R=CSVRows X=CSVClear A=AQ P=PM B=BME s=AutoAll h=AutoHK p=Ping r=Reset ?=Help");
           break;
         default:
           com.println("Unknown command");
@@ -569,6 +630,13 @@ void loop() {
   // and format as an on-demand 'S', just repeated every tick.
   if (auto_report_all_com) {
     report_all_com(hkData, aqData, fix, has_fix);
+  }
+
+  // Same idea, HK-only, while 'h' is on (default) -- skipped whenever 's' is
+  // also on, since report_all_com() above already sent an HK line this tick
+  // and sending a second one would just be duplicate downlink traffic.
+  if (auto_report_hk_com && !auto_report_all_com) {
+    report_hk_com(hkData);
   }
 
   delay(500);
@@ -684,9 +752,9 @@ void ledWaiting() {
 // GPS-fixed animation: alternates between the two requested patterns.
 void ledFixed() {
   if (i % 2 == 0) {
-    setLeds(false, true, false);  // 010
+    setLeds(true, false, false);  // 010
   } else {
-    setLeds(true, false, true);  // 101
+    setLeds(false, false, true);  // 101
   }
 }
 
