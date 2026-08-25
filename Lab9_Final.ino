@@ -5,6 +5,19 @@
 #include "gps_async.h"
 #include <string.h>  // memcpy
 
+// Forward declarations for HkData/AqData/BmeReading (real definitions
+// further down, once the sensor/eps/air_quality/bme globals their update()
+// methods read from exist). Needed here because the Arduino IDE's
+// auto-generated function prototypes (for report_hk_com/report_aq_com/
+// report_all_com/log_csv_row, all of which take these as parameters) get
+// inserted right after this leading #include block -- before the real
+// struct definitions -- so without this, those types aren't visible yet at
+// the point the auto-generated prototypes land, and the build fails with
+// "'HkData' does not name a type" (same for AqData/BmeReading).
+struct HkData;
+struct AqData;
+struct BmeReading;
+
 HeptaCdh cdh;
 HeptaCom com;
 HeptaEps eps;
@@ -21,12 +34,22 @@ void ledCycle(bool gps_fixed);
 #define AQ_ENABLED 1
 #define BME_ENABLED 1
 
+// Set to 1 to skip logging a CSV row entirely on ticks where GPS doesn't
+// have a fix yet (has_fix == false), so the log doesn't fill up with
+// pre-fix/no-fix rows when GPS is the point of collecting data at all.
+// Leave at 0 to log every tick regardless of fix status. If GPS_ENABLED is
+// 0, has_fix is always false, so this blocks all logging in that case too.
+#define CSV_REQUIRES_GPS 1
+
 // Set to 1 to talk to the PMSA003 over SoftwareSerial instead of the
 // RP2350's hardware Serial2 (UART1). Serial2 on kPmTxPin/kPmRxPin below
 // is the normal choice (GP8/GP9 are a valid UART1 TX/RX pair and free on
 // this board); flip this on only if the sensor needs to move to pins that
 // aren't a valid hardware UART pair.
-#define PMS_USE_SOFTWARE 1
+#define PMS_USE_SOFTWARE 0
+
+// In case of uC halt() call, this will reset the uC after N seconds.
+#define HALT_AUTORESET_TIME_MS 10000
 
 // ===== PM sensor UART settings =====
 constexpr uint8_t kPmTxPin = 8;
@@ -44,7 +67,6 @@ PMS::DATA pmsData;
 
 // ===== Air Quality Sensor =====
 AirQualityMp503 air_quality;  // Uses HEPTA-SAT ADC
-AirQualityMp503::QualityLevel aq_level;
 constexpr uint8_t kUserChannel = 1;  // set to 1, 2, or 3
 constexpr uint8_t kMcp3208CsPin = 17;
 constexpr uint8_t kWarmupSeconds = 0;  // 20; // Not used for now...
@@ -52,6 +74,20 @@ constexpr uint8_t mcp_channel_from_user(uint8_t user) {
   return static_cast<uint8_t>(4 + user);
 }
 const char *air_quality_to_string(AirQualityMp503::QualityLevel level);
+
+// Global + update(), same shape as pmsData/hkData above -- raw reading and
+// derived quality level travel together instead of as two separate globals
+// that could drift out of sync with each other between reads.
+struct AqData {
+  uint16_t raw = 0;
+  AirQualityMp503::QualityLevel level = AirQualityMp503::FRESH_AIR;
+
+  void update() {
+    level = air_quality.slope();
+    raw = air_quality.get_raw();
+  }
+};
+AqData aqData;
 
 // ==== BME280 Temp Pressure Humidity ====
 Bme280 bme;  // Uses I2C
@@ -67,6 +103,32 @@ struct BmeReading {
   }
 };
 BmeReading bme_data;
+
+// ==== HK (housekeeping): temp, bus/rail voltages, solar/charge current ====
+// Same fields as Lab6_satellite_integration_program's downlink_hk_data().
+// Global + update(), same shape as pmsData/bme_data above, so callers just
+// pass hkData around instead of threading 7 separate floats through every
+// function signature.
+struct HkData {
+  float temp = 0.0f;
+  float bus_v = 0.0f;
+  float v5 = 0.0f;
+  float v3v3 = 0.0f;
+  float sap = 0.0f;
+  float isol = 0.0f;
+  float ichg = 0.0f;
+
+  void update() {
+    temp = sensor.get_temperature();
+    bus_v = eps.get_bus_voltage();
+    v5 = eps.get_5v_voltage();
+    v3v3 = eps.get_3v3_voltage();
+    sap = eps.get_sap_voltage();
+    isol = eps.get_current_solar();
+    ichg = eps.get_current_charge();
+  }
+};
+HkData hkData;
 
 // ============================================================
 // Core 1 -- async, non-blocking work happens here (see setup1()/loop1()
@@ -154,14 +216,30 @@ void csv_flush() {
   csv_rows_buffered = 0;
 }
 
+// 'X' -- deletes /telemetry.csv (if present) and recreates it with just the
+// header, so the log starts over instead of 'C' downloading whatever
+// accumulated across every boot since it was last cleared. Also drops
+// whatever hadn't been flushed yet, so the row it was buffering doesn't
+// reappear in the fresh file.
+void csv_clear() {
+  csv_buf_used = 0;
+  csv_rows_buffered = 0;
+
+  if (cdh.file_exists(kCsvLogFile) && !cdh.remove_file(kCsvLogFile)) {
+    com.println("CSV_ERROR:failed to delete telemetry.csv");
+    return;
+  }
+  setup_csv_log();
+  com.println("CSV_CLEARED");
+}
+
 // Formats one row into the in-memory buffer and flushes to SD every
-// kCsvBufferRows calls (see csv_flush() above).
-void log_csv_row(float temp, float bus_v, float v5, float v3v3, float sap, float isol, float ichg,
-                 uint16_t pm1_0, uint16_t pm2_5, uint16_t pm10_0,
-                 uint16_t aq_raw, const char *aq_level_str,
-                 float bme_temp, float bme_hum, float bme_press,
-                 bool gps_has_fix, uint8_t sats_used, uint8_t sats_view, float hdop,
-                 float lat, float lon, float alt, float vel, float hdg) {
+// kCsvBufferRows calls (see csv_flush() above). Takes the same per-subsystem
+// structs as report_all_com() instead of their fields spelled out one by
+// one, so adding a field to HkData/AqData/etc. doesn't also mean threading
+// a new parameter through here.
+void log_csv_row(const HkData &hk, const AqData &aq, const PMS::DATA &pm,
+                 const BmeReading &bme, const GpsFix &fix, bool has_fix) {
   char line[kCsvRowMaxLen];
   int n = snprintf(line, sizeof(line),
                    "%lu,%.2f,%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,"
@@ -170,12 +248,12 @@ void log_csv_row(float temp, float bus_v, float v5, float v3v3, float sap, float
                    "%.2f,%.2f,%.2f,"
                    "%u,%u,%u,%.2f,"
                    "%.6f,%.6f,%.1f,%.2f,%.1f\r\n",
-                   (unsigned long)millis(), temp, bus_v, v5, v3v3, sap, isol, ichg,
-                   pm1_0, pm2_5, pm10_0,
-                   aq_raw, aq_level_str,
-                   bme_temp, bme_hum, bme_press,
-                   gps_has_fix ? 1 : 0, sats_used, sats_view, hdop,
-                   lat, lon, alt, vel, hdg);
+                   (unsigned long)millis(), hk.temp, hk.bus_v, hk.v5, hk.v3v3, hk.sap, hk.isol, hk.ichg,
+                   pm.PM_AE_UG_1_0, pm.PM_AE_UG_2_5, pm.PM_AE_UG_10_0,
+                   aq.raw, air_quality_to_string(aq.level),
+                   bme.temp_c, bme.hum_pct, bme.press_hpa,
+                   has_fix ? 1 : 0, fix.sat_num, fix.sats_in_view, fix.hdop,
+                   fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
 
   if (n <= 0)
     return;  // formatting error -- nothing to log
@@ -196,6 +274,134 @@ void log_csv_row(float temp, float bus_v, float v5, float v3v3, float sap, float
   if (csv_rows_buffered >= kCsvBufferRows) {
     csv_flush();
   }
+}
+
+// ============================================================
+// On-demand sensor reports over com (XBee)
+// ============================================================
+// Compact, machine-parsable format -- distinct from the verbose cdh lines
+// in loop() below, which are for a human watching the USB debug console.
+// Each subsystem has exactly one of these, called from its command's
+// switch-case in loop() (and from report_all_com() for 'S'), so there's a
+// single implementation per subsystem instead of each command handler
+// carrying its own copy of "how to format an HK line".
+void report_hk_com(const HkData &hk) {
+  com.printf("HK:TEMP=%.2f,BUS=%.3f,V5=%.3f,V3V3=%.3f,SAP=%.3f,ISOL=%.5f,ICHG=%.5f\r\n",
+             hk.temp, hk.bus_v, hk.v5, hk.v3v3, hk.sap, hk.isol, hk.ichg);
+}
+
+void report_pm_com() {
+  com.printf("PM:PM1_0=%u,PM2_5=%u,PM10_0=%u\r\n",
+             pmsData.PM_AE_UG_1_0, pmsData.PM_AE_UG_2_5, pmsData.PM_AE_UG_10_0);
+}
+
+void report_aq_com(const AqData &aq) {
+  com.printf("AQ:RAW=%u,LEVEL=%s\r\n", aq.raw, air_quality_to_string(aq.level));
+}
+
+void report_bme_com() {
+  com.printf("BME:TEMP=%.2f,HUM=%.2f,PRESS=%.2f\r\n",
+             bme_data.temp_c, bme_data.hum_pct, bme_data.press_hpa);
+}
+
+void report_gps_com(const GpsFix &fix, bool has_fix) {
+  com.printf("GPS:FIX=%u,QUAL=%u,SATS_USED=%u,SATS_VIEW=%u,HDOP=%.2f,LAT=%.6f,LON=%.6f,ALT=%.1f,VEL=%.2f,HDG=%.1f\r\n",
+             has_fix ? 1 : 0, fix.fix_quality, fix.sat_num, fix.sats_in_view, fix.hdop,
+             fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
+}
+
+// 'S' -- everything in one shot, one line per subsystem. Just calls the
+// five functions above rather than re-deriving anything.
+void report_all_com(const HkData &hk, const AqData &aq, const GpsFix &fix, bool has_fix) {
+  report_hk_com(hk);
+  report_pm_com();
+  report_aq_com(aq);
+  report_bme_com();
+  report_gps_com(fix, has_fix);
+}
+
+// 's' -- toggles automatically calling report_all_com() once per loop()
+// tick, instead of only on the on-demand 'S' request. Off by default so the
+// downlink stays quiet until asked; flip on for a continuous telemetry feed.
+bool auto_report_all_com = false;
+
+// 'R' -- reports how many data rows are currently in /telemetry.csv
+// (excluding the header), so the ground can decide whether it's worth
+// pulling the whole file over 'C'. Counts newlines straight from the file
+// rather than keeping a running counter in RAM: the file can carry rows
+// logged in earlier power cycles (see setup_csv_log()'s comment) that a
+// boot-local counter wouldn't know about, and csv_clear() would have to
+// reset it in lockstep too. Flushes the RAM buffer first so a row that
+// hasn't hit the SD card yet still gets counted.
+uint32_t csv_row_count() {
+  csv_flush();
+
+  File file = cdh.open_file(kCsvLogFile, FILE_READ);
+  if (!file) {
+    return 0;
+  }
+
+  uint32_t lines = 0;
+  uint8_t buf[128];
+  while (file.available()) {
+    int n = cdh.read_file(file, buf, sizeof(buf));
+    if (n <= 0) break;
+    for (int i = 0; i < n; i++) {
+      if (buf[i] == '\n') lines++;
+    }
+  }
+  file.close();
+
+  // Every line (header included) ends in "\r\n", so line count == row count
+  // + 1 for the header; 0 if the file is missing/empty rather than going negative.
+  return lines > 0 ? lines - 1 : 0;
+}
+
+void report_csv_row_count_com() {
+  com.printf("CSV_ROWS=%lu\r\n", (unsigned long)csv_row_count());
+}
+
+// 'C' -- streams /telemetry.csv over com, bracketed with start/end markers
+// (with the byte count) so the receiving end knows when the transfer is
+// actually done -- a multi-KB file at 38400 baud isn't instant. Flushes any
+// rows still sitting in the RAM buffer first so the file on disk is fully
+// current before it's read. Plain byte stream, no CRC/framing: this is
+// text, not the binary image data the v1/v2 image-tx protocols exist to
+// protect -- a dropped byte here is still a human-readable, recoverable CSV.
+void send_csv_com() {
+  csv_flush();
+
+  File file = cdh.open_file(kCsvLogFile, FILE_READ);
+  if (!file) {
+    com.println("CSV_ERROR:file not found");
+    return;
+  }
+
+  com.printf("CSV_START,%lu\r\n", (unsigned long)file.size());
+
+  uint8_t buf[128];
+  while (file.available()) {
+    int n = cdh.read_file(file, buf, sizeof(buf));
+    if (n <= 0) break;
+    com.write(buf, (size_t)n);
+  }
+  file.close();
+
+  com.printf("\r\nCSV_END\r\n");
+}
+
+// 'r' -- warm-reboots the RP2350 in software (arduino-pico's rp2040.reboot(),
+// same effect as a power cycle, no physical access needed). Flushes any CSV
+// rows still sitting in the RAM buffer first -- a reboot loses unflushed
+// rows exactly like a sudden power loss would (see csv_flush()'s comment
+// above) -- then gives the flush and this notice a moment to actually make
+// it out over SD/serial/XBee before the reset cuts power to them.
+void reset_device_com() {
+  csv_flush();
+  com.println("Resetting...");
+  cdh.println("Resetting...");
+  delay(100);
+  rp2040.reboot();
 }
 
 // ============================================================
@@ -242,16 +448,10 @@ void loop() {
   ledCycle(has_fix);
 
   // HK -- same fields as Lab6_satellite_integration_program's downlink_hk_data().
-  float temp = sensor.get_temperature();
-  float bus_voltage = eps.get_bus_voltage();
-  float v5 = eps.get_5v_voltage();
-  float v3v3 = eps.get_3v3_voltage();
-  float sap = eps.get_sap_voltage();
-  float isol = eps.get_current_solar();
-  float ichg = eps.get_current_charge();
+  hkData.update();
   cdh.printf(
     "HK: TEMP=%.2f C, BUS=%.3f V, V5=%.3f V, V3V3=%.3f V, SAP=%.3f V, ISOL=%.3f A, ICHG=%.3f A\r\n",
-    temp, bus_voltage, v5, v3v3, sap, isol, ichg);
+    hkData.temp, hkData.bus_v, hkData.v5, hkData.v3v3, hkData.sap, hkData.isol, hkData.ichg);
 
   // Particle Sensor
   if (PMS_ENABLED) {
@@ -262,11 +462,9 @@ void loop() {
   }
 
   // Air Quality
-  uint16_t aq_raw = 0;
   if (AQ_ENABLED) {
-    aq_level = air_quality.slope();
-    aq_raw = air_quality.get_raw();
-    cdh.printf("AQ: Air quality: %u (%s)\r\n", aq_raw, air_quality_to_string(aq_level));
+    aqData.update();
+    cdh.printf("AQ: Air quality: %u (%s)\r\n", aqData.raw, air_quality_to_string(aqData.level));
   }
 
   // BME
@@ -295,12 +493,11 @@ void loop() {
     }
   }
 
-  log_csv_row(temp, bus_voltage, v5, v3v3, sap, isol, ichg,
-              pmsData.PM_AE_UG_1_0, pmsData.PM_AE_UG_2_5, pmsData.PM_AE_UG_10_0,
-              aq_raw, air_quality_to_string(aq_level),
-              bme_data.temp_c, bme_data.hum_pct, bme_data.press_hpa,
-              has_fix, fix.sat_num, fix.sats_in_view, fix.hdop,
-              fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
+  // See CSV_REQUIRES_GPS above -- when set, a tick with no GPS fix yet
+  // doesn't get logged at all.
+  if (!CSV_REQUIRES_GPS || has_fix) {
+    log_csv_row(hkData, aqData, pmsData, bme_data, fix, has_fix);
+  }
 
   if (com.is_cmd_received()) {
     char cmd = com.get_command();
@@ -310,69 +507,68 @@ void loop() {
       switch (cmd) {
         // G = GPS Fix Status
         case 'G':
-          {
-            com.printf(
-              "GPS: %s (fix %lus old, gsv %lus old): fix_quality=%u sats_used=%u sats_view=%u hdop=%.2f "
-              "lat=%.6f lon=%.6f alt=%.1fm vel=%.2fm/s hdg=%.1f\r\n",
-              has_fix ? "FIX" : "no fix",
-              (unsigned long)((millis() - fix.fix_millis) / 1000),
-              (unsigned long)((millis() - fix.gsv_millis) / 1000),
-              fix.fix_quality, fix.sat_num, fix.sats_in_view, fix.hdop,
-              fix.lat, fix.lon, fix.alt, fix.velocity, fix.heading);
-            break;
-          }
+          report_gps_com(fix, has_fix);
+          break;
         // H = HouseKeeping (HK)
         case 'H':
-          {
-            com.printf(
-              "HK: TEMP=%.2f C, BUS=%.3f V, V5=%.3f V, V3V3=%.3f V, SAP=%.3f V, ISOL=%.3f A, ICHG=%.3f A\r\n",
-              temp, bus_voltage, v5, v3v3, sap, isol, ichg);
-            break;
-          }
+          report_hk_com(hkData);
+          break;
         // S = All sensors data
         case 'S':
-          {
-            // TODO: All sensor data in DRY
-            break;
-          }
+          report_all_com(hkData, aqData, fix, has_fix);
+          break;
         // C = Download CSV
         case 'C':
-          {
-            // TODO: Stream CSV
-            break;
-          }
+          send_csv_com();
+          break;
+        // R = CSV row count
+        case 'R':
+          report_csv_row_count_com();
+          break;
+        // X = Clear/erase CSV
+        case 'X':
+          csv_clear();
+          break;
         // A = AQ Sensor only
         case 'A':
-          {
-            if (AQ_ENABLED) {
-              com.printf("AQ: Air quality: %u (%s)\r\n", aq_raw, air_quality_to_string(aq_level));
-            }
-            break;
-          }
+          report_aq_com(aqData);
+          break;
         // P = PM Sensor only
         case 'P':
-          {
-            com.printf("PM: 1.0, 2.5, 10.0 (ug/m3)= %u, %u, %u\n", pmsData.PM_AE_UG_1_0, pmsData.PM_AE_UG_2_5, pmsData.PM_AE_UG_10_0);
-            break;
-          }
+          report_pm_com();
+          break;
         // B = BME Sensor only
         case 'B':
-          {
-            com.printf("BME280: Temperature=%.2f C, Humidity=%.2f %%, Pressure=%.2f hPa\r\n",
-                       bme_data.temp_c, bme_data.hum_pct, bme_data.press_hpa);
-            break;
-          }
-        // B = Ping
+          report_bme_com();
+          break;
+        // s = toggle auto-send of all sensor data every tick (like 'S', but automatic)
+        case 's':
+          auto_report_all_com = !auto_report_all_com;
+          com.printf("Auto-send all sensor data: %s\r\n", auto_report_all_com ? "ON" : "OFF");
+          break;
+        // p = Ping
         case 'p':
-          {
-            com.printf("Pong\r\n");
-            break;
-          }
+          com.printf("Pong\r\n");
+          break;
+        // r = Reset (reboot) the device
+        case 'r':
+          reset_device_com();
+          break;
+        // ? = list available commands
+        case '?':
+          com.println("Commands: G=GPS H=HK S=All C=CSV R=CSVRows X=CSVClear A=AQ P=PM B=BME s=AutoAll p=Ping r=Reset ?=Help");
+          break;
         default:
           com.println("Unknown command");
           break;
       }
     }
+  }
+
+  // Continuous telemetry feed while 's' has toggled it on -- same content
+  // and format as an on-demand 'S', just repeated every tick.
+  if (auto_report_all_com) {
+    report_all_com(hkData, aqData, fix, has_fix);
   }
 
   delay(500);
@@ -382,17 +578,23 @@ void loop() {
 
 // ==== Setup Libs ====
 
-// Fatal error indicator: all LEDs off, then all on, forever. Deliberately
-// the most visually distinct of the three patterns (whole-board flash vs.
-// the single-LED/paired-LED patterns used for normal GPS states) so an
-// error is unmistakable at a glance. Never returns, same as before.
+// Fatal error indicator: all LEDs off, then all on, flashing for 5 seconds
+// -- deliberately the most visually distinct of the three patterns
+// (whole-board flash vs. the single-LED/paired-LED patterns used for normal
+// GPS states) so an error is unmistakable at a glance -- then reboots the
+// RP2350 (same rp2040.reboot() as the 'r' command) instead of hanging
+// forever, so a transient sensor init glitch (e.g. I2C noise right at
+// power-up) gets a chance to clear on the retry instead of requiring
+// someone to notice and manually power-cycle the board.
 void halt() {
-  while (true) {
+  uint32_t start = millis();
+  while (millis() - start < HALT_AUTORESET_TIME_MS) {
     setLeds(false, false, false);  // 000
     delay(500);
     setLeds(true, true, true);  // 111
     delay(500);
   }
+  rp2040.reboot();
 }
 
 void setup_pm25_sensor() {
